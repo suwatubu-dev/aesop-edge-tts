@@ -52,6 +52,13 @@ def cleanup_files(work_dir: str, final_mp4: str):
     cleanup_path(final_mp4)
 
 
+def sanitize_tts_text(raw: str) -> str:
+    text = re.sub(r"\s+", " ", raw or "").strip()
+    # เก็บเฉพาะภาษาไทย อังกฤษ ตัวเลข เว้นวรรค และเครื่องหมายวรรคตอนพื้นฐาน
+    text = re.sub(r"[^\u0E00-\u0E7Fa-zA-Z0-9\s.,!?;:'\"()\-]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def get_audio_duration(audio_path: str) -> float:
     cmd = [
         "ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -142,20 +149,31 @@ def health():
 
 @app.post("/tts")
 async def generate_tts(req: TTSRequest, background_tasks: BackgroundTasks):
-    clean_text = re.sub(r"\s+", " ", req.text or "").strip()
+    clean_text = sanitize_tts_text(req.text)
     if not clean_text:
-        raise HTTPException(status_code=400, detail="Text is required")
+        raise HTTPException(status_code=400, detail="Text is empty after sanitization")
 
     audio_file = f"/tmp/tts_{uuid.uuid4().hex}.mp3"
+    voices_to_try = list(dict.fromkeys(v for v in [req.voice, "th-TH-PremwadeeNeural", "th-TH-NiwatNeural"] if v))
+
+    last_err = None
     try:
-        communicate = edge_tts.Communicate(clean_text, req.voice, rate=req.rate)
-        await communicate.save(audio_file)
+        for v in voices_to_try:
+            for _ in range(2):
+                try:
+                    cleanup_path(audio_file)
+                    communicate = edge_tts.Communicate(clean_text, v, rate=req.rate)
+                    await communicate.save(audio_file)
+                    if os.path.exists(audio_file) and os.path.getsize(audio_file) > 500:
+                        background_tasks.add_task(cleanup_path, audio_file)
+                        return FileResponse(audio_file, media_type="audio/mpeg", filename="narration.mp3")
+                except Exception as e:
+                    last_err = e
 
-        if not os.path.exists(audio_file) or os.path.getsize(audio_file) == 0:
-            raise HTTPException(status_code=500, detail="Generated audio file is empty")
-
-        background_tasks.add_task(cleanup_path, audio_file)
-        return FileResponse(audio_file, media_type="audio/mpeg", filename="narration.mp3")
+        raise HTTPException(
+            status_code=502,
+            detail=f"edge-tts returned no audio after retries: {last_err}"
+        )
     except HTTPException:
         cleanup_path(audio_file)
         raise
@@ -182,10 +200,11 @@ async def generate_reels_video(req: MultiSceneRequest, background_tasks: Backgro
         total_sent = len(sentences)
 
         for idx, sentence in enumerate(sentences):
+            clean_sentence = sanitize_tts_text(sentence) or sentence
             audio_file = f"{work_dir}/aud_{idx}.mp3"
             seg_mp4 = f"{work_dir}/seg_{idx}.mp4"
 
-            communicate = edge_tts.Communicate(sentence, req.voice, rate=req.rate)
+            communicate = edge_tts.Communicate(clean_sentence, req.voice, rate=req.rate)
             await communicate.save(audio_file)
             dur = get_audio_duration(audio_file)
 
