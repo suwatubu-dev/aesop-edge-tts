@@ -3,6 +3,7 @@ import re
 import math
 import uuid
 import shutil
+import asyncio
 import textwrap
 import edge_tts
 import subprocess
@@ -57,6 +58,63 @@ def sanitize_tts_text(raw: str) -> str:
     # เก็บเฉพาะภาษาไทย อังกฤษ ตัวเลข เว้นวรรค และเครื่องหมายวรรคตอนพื้นฐาน
     text = re.sub(r"[^\u0E00-\u0E7Fa-zA-Z0-9\s.,!?;:'\"()\-]", " ", text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def split_tts_chunks(text: str, max_chars: int = 220) -> list[str]:
+    text = re.sub(r"\s+", " ", text or "").strip()
+    if len(text) <= max_chars:
+        return [text] if text else []
+
+    parts = re.split(r"(?<=[.!?\n])\s+|\s+(?=[,;\-–—])", text)
+    chunks: list[str] = []
+    current = ""
+
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if len(part) > max_chars:
+            words = part.split(" ")
+            for w in words:
+                candidate = f"{current} {w}".strip() if current else w
+                if len(candidate) <= max_chars:
+                    current = candidate
+                else:
+                    if current:
+                        chunks.append(current)
+                    current = w[:max_chars]
+            continue
+
+        candidate = f"{current} {part}".strip() if current else part
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = part
+
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+async def synth_chunk_to_file(chunk_text: str, out_path: str, preferred_voice: str, rate: str):
+    voices_to_try = list(dict.fromkeys(v for v in [preferred_voice, "th-TH-PremwadeeNeural", "th-TH-NiwatNeural"] if v))
+    last_err = None
+
+    for v in voices_to_try:
+        for attempt in range(3):
+            try:
+                cleanup_path(out_path)
+                communicate = edge_tts.Communicate(chunk_text, v, rate=rate)
+                await communicate.save(out_path)
+                if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
+                    return
+            except Exception as e:
+                last_err = e
+            await asyncio.sleep(0.6 * (attempt + 1))
+
+    raise RuntimeError(f"Chunk failed ({chunk_text[:30]}...): {last_err}")
 
 
 def get_audio_duration(audio_path: str) -> float:
@@ -153,33 +211,54 @@ async def generate_tts(req: TTSRequest, background_tasks: BackgroundTasks):
     if not clean_text:
         raise HTTPException(status_code=400, detail="Text is empty after sanitization")
 
-    audio_file = f"/tmp/tts_{uuid.uuid4().hex}.mp3"
-    voices_to_try = list(dict.fromkeys(v for v in [req.voice, "th-TH-PremwadeeNeural", "th-TH-NiwatNeural"] if v))
+    chunks = split_tts_chunks(clean_text, max_chars=220)
+    job_id = uuid.uuid4().hex[:8]
+    work_dir = f"/tmp/tts_job_{job_id}"
+    os.makedirs(work_dir, exist_ok=True)
+    final_mp3 = f"/tmp/tts_{job_id}.mp3"
 
-    last_err = None
     try:
-        for v in voices_to_try:
-            for _ in range(2):
-                try:
-                    cleanup_path(audio_file)
-                    communicate = edge_tts.Communicate(clean_text, v, rate=req.rate)
-                    await communicate.save(audio_file)
-                    if os.path.exists(audio_file) and os.path.getsize(audio_file) > 500:
-                        background_tasks.add_task(cleanup_path, audio_file)
-                        return FileResponse(audio_file, media_type="audio/mpeg", filename="narration.mp3")
-                except Exception as e:
-                    last_err = e
+        part_files: list[str] = []
+        for idx, chunk in enumerate(chunks):
+            part_path = f"{work_dir}/part_{idx:03d}.mp3"
+            await synth_chunk_to_file(chunk, part_path, req.voice, req.rate)
+            part_files.append(part_path)
+            if len(chunks) > 1:
+                await asyncio.sleep(0.25)
 
-        raise HTTPException(
-            status_code=502,
-            detail=f"edge-tts returned no audio after retries: {last_err}"
-        )
+        if len(part_files) == 1:
+            shutil.move(part_files[0], final_mp3)
+        else:
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if ffmpeg_bin:
+                list_file = f"{work_dir}/list.txt"
+                with open(list_file, "w", encoding="utf-8") as f:
+                    for p in part_files:
+                        f.write(f"file '{p}'\n")
+                subprocess.run(
+                    [ffmpeg_bin, "-y", "-f", "concat", "-safe", "0", "-i", list_file, "-c", "copy", final_mp3],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                with open(final_mp3, "wb") as out_f:
+                    for p in part_files:
+                        with open(p, "rb") as in_f:
+                            out_f.write(in_f.read())
+
+        if not os.path.exists(final_mp3) or os.path.getsize(final_mp3) == 0:
+            raise HTTPException(status_code=500, detail="Merged audio file is empty")
+
+        background_tasks.add_task(cleanup_files, work_dir, final_mp3)
+        return FileResponse(final_mp3, media_type="audio/mpeg", filename="narration.mp3")
+
     except HTTPException:
-        cleanup_path(audio_file)
+        cleanup_files(work_dir, final_mp3)
         raise
     except Exception as e:
-        cleanup_path(audio_file)
-        raise HTTPException(status_code=500, detail=str(e))
+        cleanup_files(work_dir, final_mp3)
+        raise HTTPException(status_code=502, detail=str(e))
 
 
 @app.post("/v1/video/reels")
