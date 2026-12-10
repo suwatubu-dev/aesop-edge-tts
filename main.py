@@ -98,6 +98,26 @@ def split_tts_chunks(text: str, max_chars: int = 220) -> list[str]:
     return chunks
 
 
+def is_speakable_chunk(text: str) -> bool:
+    return len(re.findall(r"[\u0E00-\u0E7Fa-zA-Z0-9]", text or "")) >= 2
+
+
+def clean_chunks_list(chunks: list[str], max_chars: int = 220) -> list[str]:
+    speakable = [c.strip() for c in chunks if is_speakable_chunk(c)]
+    merged: list[str] = []
+
+    for c in speakable:
+        if not merged:
+            merged.append(c)
+            continue
+        if len(c) < 15 and len(merged[-1]) + len(c) + 1 <= max_chars:
+            merged[-1] = f"{merged[-1]} {c}"
+        else:
+            merged.append(c)
+
+    return merged
+
+
 async def synth_chunk_to_file(chunk_text: str, out_path: str, preferred_voice: str, rate: str):
     voices_to_try = list(dict.fromkeys(v for v in [preferred_voice, "th-TH-PremwadeeNeural", "th-TH-NiwatNeural"] if v))
     last_err = None
@@ -211,7 +231,11 @@ async def generate_tts(req: TTSRequest, background_tasks: BackgroundTasks):
     if not clean_text:
         raise HTTPException(status_code=400, detail="Text is empty after sanitization")
 
-    chunks = split_tts_chunks(clean_text, max_chars=220)
+    raw_chunks = split_tts_chunks(clean_text, max_chars=220)
+    chunks = clean_chunks_list(raw_chunks, max_chars=220)
+    if not chunks:
+        raise HTTPException(status_code=400, detail="No speakable text chunks found")
+
     job_id = uuid.uuid4().hex[:8]
     work_dir = f"/tmp/tts_job_{job_id}"
     os.makedirs(work_dir, exist_ok=True)
@@ -224,7 +248,7 @@ async def generate_tts(req: TTSRequest, background_tasks: BackgroundTasks):
             await synth_chunk_to_file(chunk, part_path, req.voice, req.rate)
             part_files.append(part_path)
             if len(chunks) > 1:
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.5)
 
         if len(part_files) == 1:
             shutil.move(part_files[0], final_mp3)
