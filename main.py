@@ -20,7 +20,7 @@ FONT_PATH = "tahoma.ttf" if os.path.exists("tahoma.ttf") else "/usr/share/fonts/
 
 class TTSRequest(BaseModel):
     text: str
-    voice: str = "th-TH-PremwadeeNeural"  # เปลี่ยนเป็น th-TH-NiwatNeural ได้
+    voice: str = "th-TH-PremwadeeNeural"
     rate: str = "-5%"
 
 
@@ -55,7 +55,6 @@ def cleanup_files(work_dir: str, final_mp4: str):
 
 def sanitize_tts_text(raw: str) -> str:
     text = re.sub(r"\s+", " ", raw or "").strip()
-    # เก็บเฉพาะภาษาไทย อังกฤษ ตัวเลข เว้นวรรค และเครื่องหมายวรรคตอนพื้นฐาน
     text = re.sub(r"[^\u0E00-\u0E7Fa-zA-Z0-9\s.,!?;:'\"()\-]", " ", text)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -163,7 +162,6 @@ def draw_frame_with_subtitle(
     img = Image.new("RGB", (720, 1280), color=(11, 17, 32))
     draw = ImageDraw.Draw(img)
 
-    # พื้นหลังตาราง Grid
     for y in range(0, 1280, 45):
         draw.line([(0, y), (720, y)], fill=(22, 33, 56), width=1)
     for x in range(0, 720, 45):
@@ -176,16 +174,13 @@ def draw_frame_with_subtitle(
     font_node = load_thai_font(30)
     font_sub = load_thai_font(34)
 
-    # 1. แถบแบรนด์ด้านบน
     draw.rounded_rectangle([(40, 35), (310, 80)], radius=18, fill=(14, 165, 233))
     draw.text((58, 44), "N8N AUTO WORKFLOW", fill=(11, 17, 32), font=font_badge)
     draw.text((330, 44), "AI Work Flow Automation", fill=(148, 163, 184), font=font_brand)
 
-    # 2. หัวข้อหลัก (Hook)
     title_lines = textwrap.wrap(topic, width=23)[:2]
     draw.multiline_text((45, 110), "\n".join(title_lines), fill=(250, 204, 21), font=font_title, spacing=10)
 
-    # 3. กล่อง Workflow 3 ขั้นตอน
     draw.line([(360, 320), (360, 740)], fill=(71, 85, 105), width=4)
     boxes = [
         (1, 250, "STEP 1 • TRIGGER", node1, (45, 212, 191)),
@@ -201,14 +196,12 @@ def draw_frame_with_subtitle(
         node_lines = textwrap.wrap(text_val, width=26)[:2]
         draw.multiline_text((80, y_top + 52), "\n".join(node_lines), fill=(255, 255, 255), font=font_node, spacing=4)
 
-    # 4. กล่องซับไตเติลคำใหญ่เปลี่ยนตามเสียงพากย์
     draw.rounded_rectangle([(40, 815), (680, 1065)], radius=24, fill=(15, 23, 42), outline=(250, 204, 21), width=3)
     clean_sub = re.sub(r"\s+", " ", subtitle).strip()
     sub_lines = textwrap.wrap(clean_sub, width=26)[:4]
     y_text = 845 if len(sub_lines) >= 3 else 880
     draw.multiline_text((65, y_text), "\n".join(sub_lines), fill=(255, 255, 255), font=font_sub, spacing=10)
 
-    # 5. คลื่นเสียง Audio Waveform ด้านล่างขยับตามจังหวะ
     bar_count = 28
     start_x = 55
     for i in range(bar_count):
@@ -227,6 +220,9 @@ def health():
 
 @app.post("/tts")
 async def generate_tts(req: TTSRequest, background_tasks: BackgroundTasks):
+    if not (req.text or "").strip():
+        raise HTTPException(status_code=400, detail="Text is required or empty")
+
     clean_text = sanitize_tts_text(req.text)
     if not clean_text:
         raise HTTPException(status_code=400, detail="Text is empty after sanitization")
