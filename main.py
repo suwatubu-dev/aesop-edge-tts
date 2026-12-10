@@ -118,20 +118,19 @@ def clean_chunks_list(chunks: list[str], max_chars: int = 450) -> list[str]:
 
 
 async def synth_chunk_to_file(chunk_text: str, out_path: str, preferred_voice: str, rate: str):
-    voices_to_try = list(dict.fromkeys(v for v in [preferred_voice, "th-TH-PremwadeeNeural", "th-TH-NiwatNeural"] if v))
+    voice_to_use = (preferred_voice or "th-TH-PremwadeeNeural").strip()
     last_err = None
 
-    for v in voices_to_try:
-        for attempt in range(2):
-            try:
-                cleanup_path(out_path)
-                communicate = edge_tts.Communicate(chunk_text, v, rate=rate)
-                await communicate.save(out_path)
-                if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
-                    return
-            except Exception as e:
-                last_err = e
-            await asyncio.sleep(0.3 * (attempt + 1))
+    for attempt in range(3):
+        try:
+            cleanup_path(out_path)
+            communicate = edge_tts.Communicate(chunk_text, voice_to_use, rate=rate)
+            await communicate.save(out_path)
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
+                return
+        except Exception as e:
+            last_err = e
+        await asyncio.sleep(0.4 * (attempt + 1))
 
     raise RuntimeError(f"Chunk failed ({chunk_text[:30]}...): {last_err}")
 
@@ -258,7 +257,10 @@ async def generate_tts(req: TTSRequest, background_tasks: BackgroundTasks):
                     for p in part_files:
                         f.write(f"file '{p}'\n")
                 subprocess.run(
-                    [ffmpeg_bin, "-y", "-f", "concat", "-safe", "0", "-i", list_file, "-c", "copy", final_mp3],
+                    [
+                        ffmpeg_bin, "-y", "-f", "concat", "-safe", "0", "-i", list_file,
+                        "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100", final_mp3
+                    ],
                     check=True,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
